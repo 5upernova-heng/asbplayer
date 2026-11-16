@@ -29,7 +29,7 @@ import type {
     RequestSubtitlesResponse,
     ConfirmedVideoDataSubtitleTrack,
 } from '@project/common';
-import { MediaFragment, PostMineAction, MediaFragmentErrorCode, VideoDataUiOpenReason } from '@project/common';
+import { MediaFragment, PostMineAction, MediaFragmentErrorCode, AudioErrorCode, VideoDataUiOpenReason } from '@project/common';
 import { createTheme } from '@project/common/theme';
 import type { AsbplayerSettings, DictionaryTrack, Profile, SettingsProvider } from '@project/common/settings';
 import { AudioClip, Mp3Encoder } from '@project/common/audio-clip';
@@ -54,7 +54,7 @@ import type { SeekRequest } from '@project/common/app/components/VideoPlayer';
 import VideoPlayer from '@project/common/app/components/VideoPlayer';
 import type { AlertColor } from '@mui/material/Alert';
 import type VideoChannel from '@project/common/app/services/video-channel';
-import { addBlobUrl, createBlobUrl, revokeBlobUrl } from '@project/common/blob-url';
+import { addBlobUrl, createBlobUrl, revokeBlobUrl, isActiveBlobUrl } from '@project/common/blob-url';
 import { useTranslation } from 'react-i18next';
 import { LocalizedError } from '@project/common/app/components/localized-error';
 import { useCopyHistory } from '@project/common/app/hooks/use-copy-history';
@@ -412,6 +412,70 @@ function App({
         ...(ankiDialogOpen && ankiDialogCard ? [ankiDialogCard] : []),
     ]);
     const miningContext = useMemo(() => new MiningContext(), []);
+
+    const repairCard = useCallback(
+        <T extends CardModel>(card: T): T => {
+            if (!sources.videoFile || !sources.videoFileUrl) {
+                return card;
+            }
+
+            const currentVideoFileName = sources.videoFile.file.name;
+            const isSameMedia =
+                (card.file && card.file.name === currentVideoFileName) ||
+                (!card.file && card.subtitleFileName === currentVideoFileName) ||
+                (card.file && sources.subtitleFiles.some((f) => f.file.name === card.subtitleFileName));
+
+            if (!isSameMedia) {
+                return card;
+            }
+
+            const needsRepair = !card.file || !isActiveBlobUrl(card.file.blobUrl);
+            if (!needsRepair) {
+                return card;
+            }
+
+            return {
+                ...card,
+                file: {
+                    name: currentVideoFileName,
+                    blobUrl: sources.videoFileUrl,
+                    audioTrack: card.file?.audioTrack,
+                    playbackRate: card.file?.playbackRate ?? 1,
+                },
+                image: card.image?.error === MediaFragmentErrorCode.fileLinkLost ? undefined : card.image,
+                audio: card.audio?.error === AudioErrorCode.fileLinkLost ? undefined : card.audio,
+            };
+        },
+        [sources.videoFile, sources.videoFileUrl, sources.subtitleFiles]
+    );
+
+    useEffect(() => {
+        if (!sources.videoFile || !sources.videoFileUrl) {
+            return;
+        }
+
+        const videoFileName = sources.videoFile.file.name;
+        const videoFileUrl = sources.videoFileUrl;
+
+        for (const item of copyHistoryItems) {
+            if (
+                item.file &&
+                item.file.name === videoFileName &&
+                (!isActiveBlobUrl(item.file.blobUrl) || item.file.blobUrl !== videoFileUrl)
+            ) {
+                const updatedItem: CopyHistoryItem = {
+                    ...item,
+                    file: {
+                        ...item.file,
+                        blobUrl: videoFileUrl,
+                    },
+                    image: item.image?.error === MediaFragmentErrorCode.fileLinkLost ? undefined : item.image,
+                    audio: item.audio?.error === AudioErrorCode.fileLinkLost ? undefined : item.audio,
+                };
+                void saveCopyHistoryItem(updatedItem);
+            }
+        }
+    }, [sources.videoFile, sources.videoFileUrl, copyHistoryItems, saveCopyHistoryItem]);
     const [settingsDialogOpen, setSettingsDialogOpen] = useState<boolean>(false);
     const [settingsDialogScrollToId, setSettingsDialogScrollToId] = useState<string>();
     const [disableKeyEvents, setDisableKeyEvents] = useState<boolean>(false);
@@ -485,13 +549,13 @@ function App({
             }
 
             const item = ankiDialogItem ?? copyHistoryItemsRef.current[copyHistoryItemsRef.current.length - 1];
-            setAnkiDialogCard(item);
+            setAnkiDialogCard(repairCard(item));
             setAnkiDialogOpen(true);
             setAnkiDialogDisabled(false);
             setDisableKeyEvents(true);
             miningContext.started();
         },
-        [miningContext]
+        [miningContext, repairCard]
     );
 
     const handleAnkiDialogRequestFromVideoPlayer = useCallback(
@@ -807,7 +871,8 @@ function App({
     const handleDownloadAudio = useCallback(
         async (card: CardModel) => {
             try {
-                const clip = AudioClip.fromCard(card, settings.audioPaddingStart, settings.audioPaddingEnd, false);
+                const repairedCard = repairCard(card);
+                const clip = AudioClip.fromCard(repairedCard, settings.audioPaddingStart, settings.audioPaddingEnd, false);
 
                 if (clip?.error === undefined) {
                     if (settings.preferMp3) {
@@ -822,14 +887,15 @@ function App({
                 handleError(e);
             }
         },
-        [handleError, settings.audioPaddingStart, settings.audioPaddingEnd, settings.preferMp3, t]
+        [handleError, repairCard, settings.audioPaddingStart, settings.audioPaddingEnd, settings.preferMp3, t]
     );
 
     const handleDownloadImage = useCallback(
         (item: CardModel) => {
             try {
+                const repairedItem = repairCard(item);
                 const image = MediaFragment.fromCard(
-                    item,
+                    repairedItem,
                     settings.maxImageWidth,
                     settings.maxImageHeight,
                     settings.mediaFragmentFormat,
@@ -852,6 +918,7 @@ function App({
         },
         [
             handleError,
+            repairCard,
             settings.maxImageWidth,
             settings.maxImageHeight,
             settings.mediaFragmentFormat,
@@ -910,12 +977,15 @@ function App({
         setJumpToSubtitle(undefined);
     }, []);
 
-    const handleAnki = useCallback((card: CardModel) => {
-        setAnkiDialogCard(card);
-        setAnkiDialogOpen(true);
-        setAnkiDialogDisabled(false);
-        setDisableKeyEvents(true);
-    }, []);
+    const handleAnki = useCallback(
+        (card: CardModel) => {
+            setAnkiDialogCard(repairCard(card));
+            setAnkiDialogOpen(true);
+            setAnkiDialogDisabled(false);
+            setDisableKeyEvents(true);
+        },
+        [repairCard]
+    );
 
     const handleAnkiDialogCancel = useCallback(() => {
         setAnkiDialogOpen(false);
